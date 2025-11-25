@@ -1,0 +1,27 @@
+
+journalctl -u hydro-db-bridge.service -f
+journalctl -u hydro-sensor-publisher-stream.service -f
+
+mosquitto_sub -h 127.0.0.1 -u hydrobox -P 'fokinpipol123' -t 'hydrobox/gateway/#' -v
+mosquitto_sub -h 127.0.0.1 -u hydrobox -P 'fokinpipol123' -t 'hydrobox/dbbridge/#' -v
+mosquitto_sub -h 127.0.0.1 -u hydrobox -P 'fokinpipol123' -t 'hydrobox/actuators/#' -v
+mosquitto_sub -h 127.0.0.1 -u hydrobox -P 'fokinpipol123' -t 'hydrobox/debug/publisher' -v
+mosquitto_sub -h 127.0.0.1 -u hydrobox -P 'fokinpipol123' -t 'hydrobox/sensors/json' -v
+mosquitto_sub -h 127.0.0.1 -u hydrobox -P 'fokinpipol123' -t 'hydrobox/debug/#' -v
+
+############################PASOS PARA ADJUSTAR CADA CUANTO EL ENVIAR DATOS A LA DB DE LOS SENSORES############################
+sudo systemctl daemon-reload
+sudo systemctl restart hydro-db-bridge.service
+journalctl -u hydro-db-bridge.service -f
+
+############################REGARGAR LOS SERVICIOS############################
+sudo systemctl daemon-reload
+
+############################REINICIAR EL SERVICIO DEL BRIDGE (BROKER -> HOSTIGNER-DB)############################
+sudo systemctl restart hydro-db-bridge.service
+
+############################DETENER EL SERVICIO DEL BRIDGE (BROKER -> HOSTINGER-DB)############################
+sudo systemctl stop hydro-db-bridge.service
+
+############################SUSCRIBIRSE AL SERVICIO DEL BRIDGE PARA VER LOGS (INSERTS Y ERRORES)############################
+mosquitto_sub -h 127.0.0.1 -u hydrobox -P 'fokinpipol123' -t 'hydrobox/dbbridge/#' -v

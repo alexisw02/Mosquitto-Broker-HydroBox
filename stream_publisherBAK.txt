@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+import os, sys, time, binascii, json, threading
+import paho.mqtt.client as mqtt
+import serial
+
+# ==== Config por entorno ====
+MQTT_HOST = os.getenv("MQTT_HOST","127.0.0.1")
+MQTT_PORT = int(os.getenv("MQTT_PORT","1883"))
+MQTT_USER = os.getenv("MQTT_USER","")
+MQTT_PASS = os.getenv("MQTT_PASS","")
+MQTT_BASE = os.getenv("MQTT_BASE","hydrobox")
+
+SER_DEV   = os.getenv("SER_DEV","/dev/ttyACM0")
+SER_BAUD  = int(os.getenv("SER_BAUD","9600"))
+
+# Caudal para dosificación (ml por segundo)
+DOSER_A_ML_PER_S = float(os.getenv("DOSER_A_ML_PER_S","1.0"))
+DOSER_B_ML_PER_S = float(os.getenv("DOSER_B_ML_PER_S","1.0"))
+DOSER_C_ML_PER_S = float(os.getenv("DOSER_C_ML_PER_S","1.0"))
+
+# ==== Tópicos ====
+TOP_STATUS    = f"{MQTT_BASE}/publisher/status"
+TOP_DEBUG     = f"{MQTT_BASE}/debug/publisher"
+TOP_RAW       = f"{MQTT_BASE}/debug/raw"
+TOP_RAWHEX    = f"{MQTT_BASE}/debug/raw_hex"
+TOP_JSON      = f"{MQTT_BASE}/sensors/json"
+TOP_ACTUATOR  = f"{MQTT_BASE}/actuators/+/set"          # suscripción
+TOP_STATE_FMT = f"{MQTT_BASE}/actuators/{{dev}}/state"   # publicación de eco/estado
+
+def now(): return time.strftime("%Y-%m-%d %H:%M:%S")
+
+# ===== Utilidades =====
+def safe_publish(client, topic, payload, qos=0, retain=False):
+    try:
+        client.publish(topic, payload, qos=qos, retain=retain)
+    except Exception as e:
+        print(f"[PUB ERR] {e}", flush=True)
+
+def map_device_and_payload_to_cmds(dev: str, d: dict):
+    """
+    Devuelve lista de comandos serial (str) o una tupla ('DOSE', cmd_on, cmd_off, seconds)
+    Soporta:
+      {"on": true/false}
+      {"state": "ON"/"OFF"}
+      {"dose_ml": 10}
+    """
+    dev = dev.lower()
+    on  = None
+
+    if "on" in d:
+        on = bool(d["on"])
+    elif "state" in d and isinstance(d["state"], str):
+        on = d["state"].strip().upper() == "ON"
+
+    # --- conmutación simple ---
+    if on is not None:
+        if dev == "light":   return ["ON"]  if on else ["OFF"]
+        if dev == "fan":     return ["EN"]  if on else ["AP"]
+        if dev == "pump":    return ["BAON"] if on else ["BAOFF"]
+        if dev == "doser_a": return ["BON1"] if on else ["BOFF1"]
+        if dev == "doser_b": return ["BON2"] if on else ["BOFF2"]
+        if dev == "doser_c": return ["BON3"] if on else ["BOFF3"]
+
+    # --- dosificación cronometrada ---
+    if "dose_ml" in d:
+        try:
+            ml = float(d["dose_ml"])
+        except:
+            ml = 0.0
+        if ml <= 0:
+            return []
+
+        if dev == "doser_a":
+            seconds = ml / max(DOSER_A_ML_PER_S, 0.001)
+            return ("DOSE","BON1","BOFF1",seconds)
+        if dev == "doser_b":
+            seconds = ml / max(DOSER_B_ML_PER_S, 0.001)
+            return ("DOSE","BON2","BOFF2",seconds)
+        if dev == "doser_c":
+            seconds = ml / max(DOSER_C_ML_PER_S, 0.001)
+            return ("DOSE","BON3","BOFF3",seconds)
+
+    return []
+
+def main():
+    client = mqtt.Client()
+    if MQTT_USER:
+        client.username_pw_set(MQTT_USER, MQTT_PASS)
+    client.will_set(TOP_STATUS, "offline", qos=1, retain=True)
+
+    ser = None
+    ser_lock = threading.Lock()
+
+    def log(msg):
+        print(msg, flush=True)
+        safe_publish(client, TOP_DEBUG, msg)
+
+    def write_serial_line(line: str):
+        with ser_lock:
+            try:
+                ser.write((line.strip() + "\r\n").encode("utf-8"))
+                ser.flush()
+                log(f"[{now()}] TX->SERIAL: {line.strip()}")
+            except Exception as e:
+                log(f"[{now()}] ERROR write serial: {e}")
+
+    def on_connect(c, u, f, rc):
+        log(f"[{now()}] MQTT conectado rc={rc}")
+        c.subscribe(TOP_ACTUATOR, qos=1)   # 🔔 escucha órdenes de actuadores
+        safe_publish(c, TOP_STATUS, "online", qos=1, retain=True)
+
+    def on_message(c, u, msg):
+        # Tópico: .../actuators/<dev>/set
+        try:
+            parts = msg.topic.split("/")
+            dev = parts[-2] if len(parts) >= 3 else ""
+        except:
+            dev = ""
+
+        # Parse JSON
+        try:
+            payload = msg.payload.decode()
+            d = json.loads(payload) if payload else {}
+            if not isinstance(d, dict): d = {}
+        except Exception as e:
+            log(f"[{now()}] WARN bad JSON: {e}")
+            d = {}
+
+        action = map_device_and_payload_to_cmds(dev, d)
+        if not action:
+            log(f"[{now()}] Ignorado {dev}: {d}")
+            return
+
+        # Dosificación cronometrada en hilo aparte
+        if isinstance(action, tuple) and action[0] == "DOSE":
+            _, cmd_on, cmd_off, seconds = action
+
+            def dose_routine():
+                write_serial_line(cmd_on)
+                time.sleep(max(0.0, seconds))
+                write_serial_line(cmd_off)
+                safe_publish(client, TOP_STATE_FMT.format(dev=dev), json.dumps({"dosed_ml": d.get("dose_ml", 0)}))
+
+            threading.Thread(target=dose_routine, daemon=True).start()
+            log(f"[{now()}] DOSE {dev}: {d}")
+            return
+
+        # Lista de comandos simples
+        for cmd in action:
+            write_serial_line(cmd)
+        # Eco estado si venía 'on'
+        if "on" in d:
+            safe_publish(client, TOP_STATE_FMT.format(dev=dev), json.dumps({"on": bool(d["on"])}))
+
+    client.on_connect = on_connect
+    client.on_message = on_message
+    client.connect(MQTT_HOST, MQTT_PORT, 30)
+    client.loop_start()
+
+    # Abre el serial
+    try:
+        ser = serial.Serial(SER_DEV, SER_BAUD, timeout=1)
+    except Exception as e:
+        log(f"[{now()}] ERROR abriendo {SER_DEV} @ {SER_BAUD}: {e}")
+        time.sleep(2)
+        safe_publish(client, TOP_STATUS, "offline", qos=1, retain=True)
+        client.loop_stop()
+        sys.exit(1)
+
+    log(f"[{now()}] Serial abierto {SER_DEV} @ {SER_BAUD}")
+
+    # Arranque: pide modo stream de sensores (si tu firmware lo soporta)
+    try:
+        write_serial_line("STREAM=1")
+    except Exception as e:
+        log(f"[{now()}] WARN STREAM=1: {e}")
+
+    # Bucle: solo lee y publica debug/raw/json como antes
+    try:
+        while True:
+            raw = ser.readline()
+            if not raw:
+                continue
+            try:
+                safe_publish(client, TOP_RAWHEX, binascii.hexlify(raw).decode())
+            except: pass
+
+            try:
+                line = raw.decode("utf-8", errors="replace").strip()
+            except:
+                line = ""
+            safe_publish(client, TOP_RAW, line if line else "(empty)")
+
+            if not line:
+                continue
+
+            # Reempaquetado simple a JSON (como ya tenías):
+            data = {}
+            try:
+                for part in line.split(";"):
+                    if ":" not in part: continue
+                    k, v = part.split(":", 1)
+                    k = k.strip(); v = v.strip()
+                    try: v2 = float(v)
+                    except: v2 = v
+                    data[k] = v2
+            except Exception as e:
+                log(f"[{now()}] WARN parseando línea: {e}")
+
+            if data:
+                payload = json.dumps({"ts": int(time.time()), **data})
+                safe_publish(client, TOP_JSON, payload)
+
+            # reafirma streaming cada 60 s
+            # (puedes bajar o quitar esto si no lo necesitas)
+            # ...
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try: ser.close()
+        except: pass
+        safe_publish(client, TOP_STATUS, "offline", qos=1, retain=True)
+        client.loop_stop()
+
+if __name__ == "__main__":
+    main()
